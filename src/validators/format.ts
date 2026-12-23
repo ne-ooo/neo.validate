@@ -1,10 +1,8 @@
 import type { Base64Options, JSONOptions } from '../types.js'
-import { INVALID_OPTION, readOwnDataOption } from '../options.js'
+import { isPositiveInteger, readOwnDataOption } from '../options.js'
 
-const STANDARD_BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-const URL_SAFE_BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
-const STANDARD_BASE64_PATTERN = /^([A-Za-z0-9+/]+)(={0,2})$/
-const URL_SAFE_BASE64_PATTERN = /^([A-Za-z0-9_-]+)(={0,2})$/
+const STANDARD_BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/
+const URL_SAFE_BASE64_PATTERN = /^[\w-]+={0,2}$/
 const HEXADECIMAL_PATTERN = /^[0-9A-Fa-f]+$/
 const HEX_COLOR_PATTERN = /^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/
 const ISO8601_PATTERN =
@@ -13,6 +11,7 @@ const RFC3339_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/
 const ZERO_FRACTION_PATTERN = /^0+$/
 const DEFAULT_MAX_JSON_LENGTH = 1_048_576
+const DAYS_BY_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const
 
 /**
  * Check if string is valid JSON
@@ -29,18 +28,21 @@ const DEFAULT_MAX_JSON_LENGTH = 1_048_576
  * isJSON('invalid') // false
  * ```
  */
-export function isJSON(str: string, options: JSONOptions = {}): boolean {
+export function isJSON(
+  str: string,
+  options: JSONOptions = undefined as unknown as JSONOptions
+): boolean {
   if (typeof str !== 'string' || str.length === 0) {
     return false
   }
 
-  const maxLength = readOwnDataOption(options, 'maxLength', DEFAULT_MAX_JSON_LENGTH)
-  if (
-    maxLength === INVALID_OPTION ||
-    !isPositiveInteger(maxLength) ||
-    str.length > maxLength
-  ) {
-    return false
+  if (options === undefined) {
+    if (str.length > DEFAULT_MAX_JSON_LENGTH) return false
+  } else {
+    const maxLength = readOwnDataOption(options, 'maxLength', DEFAULT_MAX_JSON_LENGTH)
+    if (!isPositiveInteger(maxLength) || str.length > maxLength) {
+      return false
+    }
   }
 
   try {
@@ -49,6 +51,25 @@ export function isJSON(str: string, options: JSONOptions = {}): boolean {
   } catch {
     return false
   }
+}
+
+export function isValidBase64String(str: string, urlSafe: boolean): boolean {
+  if (!(urlSafe ? URL_SAFE_BASE64_PATTERN : STANDARD_BASE64_PATTERN).test(str)) {
+    return false
+  }
+
+  const len = str.length
+  const pad =
+    str.charCodeAt(len - 1) !== 61 ? 0 : str.charCodeAt(len - 2) === 61 ? 2 : 1
+  const dataLen = len - pad
+  const remainder = dataLen & 3
+  if (remainder === 1 || (pad > 0 && (len & 3) !== 0)) return false
+  if (remainder === 0) return true
+
+  const lastChar = str[dataLen - 1]!
+  return remainder === 2
+    ? 'AQgw'.includes(lastChar)
+    : 'AEIMQUYcgkosw048'.includes(lastChar)
 }
 
 /**
@@ -65,34 +86,22 @@ export function isJSON(str: string, options: JSONOptions = {}): boolean {
  * isBase64('SGVsbG8-V29ybGQ', { urlSafe: true }) // true
  * ```
  */
-export function isBase64(str: string, options: Base64Options = {}): boolean {
+export function isBase64(
+  str: string,
+  options: Base64Options = undefined as unknown as Base64Options
+): boolean {
   if (typeof str !== 'string' || str.length === 0) {
     return false
   }
 
-  const urlSafe = readOwnDataOption(options, 'urlSafe', false)
-  if (urlSafe === INVALID_OPTION || typeof urlSafe !== 'boolean') return false
-  const alphabet = urlSafe ? URL_SAFE_BASE64_ALPHABET : STANDARD_BASE64_ALPHABET
-  const pattern = urlSafe ? URL_SAFE_BASE64_PATTERN : STANDARD_BASE64_PATTERN
-  const match = str.match(pattern)
-  if (!match) return false
-
-  const data = match[1] ?? ''
-  const paddingLength = match[2]?.length ?? 0
-  const remainder = data.length % 4
-  if (remainder === 1) return false
-
-  if (paddingLength > 0) {
-    if (str.length % 4 !== 0) return false
-    if (paddingLength === 1 && remainder !== 3) return false
-    if (paddingLength === 2 && remainder !== 2) return false
+  let urlSafe = false
+  if (options !== undefined) {
+    const rawUrlSafe = readOwnDataOption(options, 'urlSafe', false)
+    if (typeof rawUrlSafe !== 'boolean') return false
+    urlSafe = rawUrlSafe
   }
 
-  const lastValue = alphabet.indexOf(data.at(-1) ?? '')
-  if (remainder === 2 && (lastValue & 0b1111) !== 0) return false
-  if (remainder === 3 && (lastValue & 0b11) !== 0) return false
-
-  return true
+  return isValidBase64String(str, urlSafe)
 }
 
 /**
@@ -255,12 +264,13 @@ function isPossibleRfc3339LeapSecond(
 }
 
 function isValidCalendarDate(year: number, month: number, day: number): boolean {
-  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false
   if (month < 1 || month > 12 || day < 1) return false
 
-  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
-  const daysByMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-  return day <= (daysByMonth[month - 1] ?? 0)
+  let maxDay: number = DAYS_BY_MONTH[month - 1]!
+  if (month === 2 && year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)) {
+    maxDay = 29
+  }
+  return day <= maxDay
 }
 
 function isValidTime(
@@ -296,8 +306,4 @@ function isValidIsoOffset(hour: number, minute: number): boolean {
 
 function isValidRfc3339Offset(hour: number, minute: number): boolean {
   return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59
-}
-
-function isPositiveInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }

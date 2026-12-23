@@ -41,7 +41,19 @@ export function escape(str: string): string {
     return ''
   }
 
-  return str.replace(HTML_ESCAPE_PATTERN, (char) => HTML_ESCAPE_ENTITIES[char] ?? char)
+  HTML_ESCAPE_PATTERN.lastIndex = 0
+  if (!HTML_ESCAPE_PATTERN.test(str)) return str
+
+  let out = ''
+  let lastIndex = 0
+  do {
+    const index = HTML_ESCAPE_PATTERN.lastIndex - 1
+    if (lastIndex !== index) out += str.slice(lastIndex, index)
+    out += HTML_ESCAPE_ENTITIES[str[index]!]!
+    lastIndex = index + 1
+  } while (HTML_ESCAPE_PATTERN.test(str))
+
+  return lastIndex < str.length ? out + str.slice(lastIndex) : out
 }
 
 /**
@@ -63,8 +75,5 @@ export function unescape(str: string): string {
     return ''
   }
 
-  return str.replace(
-    HTML_UNESCAPE_PATTERN,
-    (entity) => HTML_UNESCAPE_ENTITIES[entity] ?? entity
-  )
+  return str.replace(HTML_UNESCAPE_PATTERN, (entity) => HTML_UNESCAPE_ENTITIES[entity]!)
 }

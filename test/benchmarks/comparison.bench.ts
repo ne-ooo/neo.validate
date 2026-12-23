@@ -189,6 +189,7 @@ describe('neo.validate vs validator.js - Performance Comparison', () => {
   describe('Format Validation', () => {
     const jsonStr = '{"key":"value","number":123}'
     const base64Str = 'SGVsbG8gV29ybGQ='
+    const longBase64Str = 'SGVsbG8gV29ybGQh'.repeat(64)
 
     bench('neo.validate - isJSON', () => {
       isJSON(jsonStr)
@@ -205,10 +206,20 @@ describe('neo.validate vs validator.js - Performance Comparison', () => {
     bench('validator.js - isBase64', () => {
       validator.isBase64(base64Str)
     })
+
+    bench('neo.validate - isBase64 (1024 chars)', () => {
+      isBase64(longBase64Str)
+    })
+
+    bench('validator.js - isBase64 (1024 chars)', () => {
+      validator.isBase64(longBase64Str)
+    })
   })
 
   describe('Sanitization', () => {
     const htmlStr = '<script>alert("XSS")</script>'
+    const cleanText1k = 'Hello world! This is plain safe text without any HTML tags. '.repeat(17)
+    const sparseText1k = `It's a plain paragraph of text without markup. ${'Hello world! This is plain safe text without any HTML tags. '.repeat(16)}Don't break.`
     const email = 'Test.User+tag@Gmail.com'
 
     bench('neo.validate - escape', () => {
@@ -217,6 +228,22 @@ describe('neo.validate vs validator.js - Performance Comparison', () => {
 
     bench('validator.js - escape', () => {
       validator.escape(htmlStr)
+    })
+
+    bench('neo.validate - escape (1020 clean chars)', () => {
+      escape(cleanText1k)
+    })
+
+    bench('validator.js - escape (1020 clean chars)', () => {
+      validator.escape(cleanText1k)
+    })
+
+    bench('neo.validate - escape (1019 sparse chars)', () => {
+      escape(sparseText1k)
+    })
+
+    bench('validator.js - escape (1019 sparse chars)', () => {
+      validator.escape(sparseText1k)
     })
 
     bench('neo.validate - normalizeEmail', () => {

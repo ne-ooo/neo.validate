@@ -1,8 +1,13 @@
 import type { URLOptions } from '../types.js'
-import { copyOwnStringArray, INVALID_OPTION, readOwnDataOption } from '../options.js'
+import { isValidDnsLabels } from '../email-domain.js'
+import {
+  copyOwnNormalizedSet,
+  isPositiveInteger,
+  MISSING_OPTION,
+  readOwnDataOption,
+} from '../options.js'
 import { isBase64 } from './format.js'
 
-const DATA_URL_PATTERN = /^data:/i
 const URL_PROTOCOL_PATTERN = /^[a-z][a-z\d+.-]*:\/\//i
 const ABSOLUTE_URL_SCHEME_PATTERN = /^[a-z][a-z\d+.-]*:/i
 const UNSAFE_URL_INPUT_PATTERN = /[\\\x00-\x1F\x7F]/
@@ -10,11 +15,10 @@ const INVALID_PERCENT_ENCODING_PATTERN = /%(?![0-9A-Fa-f]{2})/
 const AUTHORITY_END_PATTERN = /[/?#]/
 const BRACKETED_HOST_WITH_PORT_PATTERN = /^\[[^\]]+\]:\d+$/
 const HOST_WITH_PORT_PATTERN = /:\d+$/
-const IPV4_PART_PATTERN = /^\d{1,3}$/
-const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i
-const DNS_TLD_PATTERN = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/i
+const URL_IPV4_PATTERN =
+  /^(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)$/
 const DEFAULT_MAX_URL_LENGTH = 2084
-const DEFAULT_PROTOCOLS = ['http', 'https', 'ftp'] as const
+const DEFAULT_PROTOCOL_SET: ReadonlySet<string> = /* @__PURE__ */ new Set(['http', 'https', 'ftp'])
 const ALWAYS_INVALID_URL = (_str: string): boolean => false
 
 /**
@@ -83,17 +87,15 @@ function validateURL(str: string, resolvedOptions: ResolvedUrlOptions): boolean 
 
   if (
     str.length > maxLength ||
-    str.startsWith(' ') ||
-    str.endsWith(' ') ||
+    str.charCodeAt(0) === 32 ||
+    str.charCodeAt(str.length - 1) === 32 ||
     UNSAFE_URL_INPUT_PATTERN.test(str)
   ) {
     return false
   }
 
-  const isDataUrl = DATA_URL_PATTERN.test(str)
   const hasAbsoluteScheme = ABSOLUTE_URL_SCHEME_PATTERN.test(str)
-
-  if (!isDataUrl && requireProtocol && !hasAbsoluteScheme) {
+  if (!hasAbsoluteScheme && requireProtocol) {
     return false
   }
 
@@ -108,23 +110,22 @@ function validateURL(str: string, resolvedOptions: ResolvedUrlOptions): boolean 
     return false
   }
 
-  const protocol = url.protocol.slice(0, -1).toLowerCase()
-  const { hasQueryComponent, hasFragmentComponent } = getUrlComponentPresence(url)
+  const rawProtocol = url.protocol
+  const protocol = rawProtocol.slice(0, -1).toLowerCase()
 
   if (protocol === 'data') {
     if (!allowDataUrl) return false
     if (!isValidDataUrl(url)) return false
     if (allowedHosts.size > 0) return false
-    if (!allowQueryComponents && hasQueryComponent) return false
-    if (!allowFragments && hasFragmentComponent) return false
-    return true
+    return checkComponents(url, allowQueryComponents, allowFragments)
   }
 
   if (requireValidProtocol && !protocols.has(protocol)) {
     return false
   }
 
-  if ((requireHost || requirePort) && !url.hostname) {
+  const rawHostname = url.hostname
+  if ((requireHost || requirePort) && !rawHostname) {
     return false
   }
 
@@ -132,29 +133,51 @@ function validateURL(str: string, resolvedOptions: ResolvedUrlOptions): boolean 
     return false
   }
 
-  const hostname = normalizeParsedHostname(url.hostname)
-  if (url.hostname && !hostname) return false
-  if (
-    allowedHosts.size > 0 &&
-    (!hostname || !allowedHosts.has(hostname))
-  ) {
-    return false
-  }
-  if (hostname && disallowedHosts.has(hostname)) {
+  if (rawHostname) {
+    const hostname = normalizeParsedHostname(rawHostname)
+    if (!hostname) return false
+    if (allowedHosts.size > 0 && !allowedHosts.has(hostname)) {
+      return false
+    }
+    if (disallowedHosts.size > 0 && disallowedHosts.has(hostname)) {
+      return false
+    }
+    if (
+      !hostname.includes(':') &&
+      !URL_IPV4_PATTERN.test(hostname) &&
+      !isValidDnsLabels(
+        hostname.endsWith('.') ? hostname.slice(0, -1) : hostname,
+        requireTld
+      )
+    ) {
+      return false
+    }
+  } else if (allowedHosts.size > 0) {
     return false
   }
 
-  if (hostname && !isIpHostname(hostname) && !isValidDnsHostname(hostname, requireTld)) {
-    return false
+  if (!allowQueryComponents || !allowFragments) {
+    return checkComponents(url, allowQueryComponents, allowFragments)
   }
 
-  if (!allowQueryComponents && hasQueryComponent) {
-    return false
-  }
-  if (!allowFragments && hasFragmentComponent) {
-    return false
-  }
+  return true
+}
 
+function checkComponents(
+  url: URL,
+  allowQueryComponents: boolean,
+  allowFragments: boolean
+): boolean {
+  if (allowQueryComponents && allowFragments) return true
+  const href = url.href
+  const fragmentIndex = href.indexOf('#')
+  if (!allowFragments && fragmentIndex !== -1) return false
+  if (!allowQueryComponents) {
+    const queryIndex = href.indexOf('?')
+    if (queryIndex !== -1 && (fragmentIndex === -1 || queryIndex < fragmentIndex)) {
+      return false
+    }
+  }
   return true
 }
 
@@ -173,91 +196,64 @@ interface ResolvedUrlOptions {
   disallowedHosts: ReadonlySet<string>
 }
 
-const DEFAULT_RESOLVED_URL_OPTIONS = Object.freeze(resolveUrlOptions({})!)
+const DEFAULT_RESOLVED_URL_OPTIONS = /* @__PURE__ */ Object.freeze(
+  /* @__PURE__ */ resolveUrlOptions({})!
+)
 
-function resolveUrlOptions(value: unknown): ResolvedUrlOptions | null {
-  if (!value || typeof value !== 'object') return null
-
-  try {
-    const maxLength = readOwnDataOption(value, 'maxLength', DEFAULT_MAX_URL_LENGTH)
-    const protocolsValue = readOwnDataOption(value, 'protocols', DEFAULT_PROTOCOLS)
-    const requireProtocol = readOwnDataOption(value, 'requireProtocol', true)
-    const requireHost = readOwnDataOption(value, 'requireHost', true)
-    const requireTld = readOwnDataOption(value, 'requireTld', false)
-    const requirePort = readOwnDataOption(value, 'requirePort', false)
-    const requireValidProtocol = readOwnDataOption(value, 'requireValidProtocol', true)
-    const allowQueryComponents = readOwnDataOption(value, 'allowQueryComponents', true)
-    const allowFragments = readOwnDataOption(value, 'allowFragments', true)
-    const allowDataUrl = readOwnDataOption(value, 'allowDataUrl', false)
-    const allowedHostsValue = readOwnDataOption(value, 'allowedHosts', [])
-    const disallowedHostsValue = readOwnDataOption(value, 'disallowedHosts', [])
-    const protocols = copyOwnStringArray(protocolsValue)
-    const allowedHostValues = copyOwnStringArray(allowedHostsValue)
-    const disallowedHostValues = copyOwnStringArray(disallowedHostsValue)
-
-    if (
-      maxLength === INVALID_OPTION ||
-      protocolsValue === INVALID_OPTION ||
-      requireProtocol === INVALID_OPTION ||
-      requireHost === INVALID_OPTION ||
-      requireTld === INVALID_OPTION ||
-      requirePort === INVALID_OPTION ||
-      requireValidProtocol === INVALID_OPTION ||
-      allowQueryComponents === INVALID_OPTION ||
-      allowFragments === INVALID_OPTION ||
-      allowDataUrl === INVALID_OPTION ||
-      allowedHostsValue === INVALID_OPTION ||
-      disallowedHostsValue === INVALID_OPTION ||
-      !isPositiveInteger(maxLength) ||
-      !protocols ||
-      protocols.some((protocol) => protocol.length === 0) ||
-      !allowedHostValues ||
-      !disallowedHostValues ||
-      typeof requireProtocol !== 'boolean' ||
-      typeof requireHost !== 'boolean' ||
-      typeof requireTld !== 'boolean' ||
-      typeof requirePort !== 'boolean' ||
-      typeof requireValidProtocol !== 'boolean' ||
-      typeof allowQueryComponents !== 'boolean' ||
-      typeof allowFragments !== 'boolean' ||
-      typeof allowDataUrl !== 'boolean'
-    ) {
-      return null
-    }
-
-    const allowedHosts = normalizeHostList(allowedHostValues)
-    const disallowedHosts = normalizeHostList(disallowedHostValues)
-    if (!allowedHosts || !disallowedHosts) return null
-
-    return {
-      maxLength,
-      protocols: new Set(protocols.map((protocol) => protocol.toLowerCase())),
-      requireProtocol,
-      requireHost,
-      requireTld,
-      requirePort,
-      requireValidProtocol,
-      allowQueryComponents,
-      allowFragments,
-      allowDataUrl,
-      allowedHosts,
-      disallowedHosts,
-    }
-  } catch {
-    return null
-  }
+function normalizeProtocol(protocol: string): string | null {
+  return protocol.length > 0 ? protocol.toLowerCase() : null
 }
 
-function getUrlComponentPresence(url: URL): {
-  hasQueryComponent: boolean
-  hasFragmentComponent: boolean
-} {
-  const queryIndex = url.href.indexOf('?')
-  const fragmentIndex = url.href.indexOf('#')
+function resolveUrlOptions(value: unknown): ResolvedUrlOptions | null {
+  const maxLength = readOwnDataOption(value, 'maxLength', DEFAULT_MAX_URL_LENGTH)
+  const protocolsValue = readOwnDataOption(value, 'protocols', MISSING_OPTION)
+  const requireProtocol = readOwnDataOption(value, 'requireProtocol', true)
+  const requireHost = readOwnDataOption(value, 'requireHost', true)
+  const requireTld = readOwnDataOption(value, 'requireTld', false)
+  const requirePort = readOwnDataOption(value, 'requirePort', false)
+  const requireValidProtocol = readOwnDataOption(value, 'requireValidProtocol', true)
+  const allowQueryComponents = readOwnDataOption(value, 'allowQueryComponents', true)
+  const allowFragments = readOwnDataOption(value, 'allowFragments', true)
+  const allowDataUrl = readOwnDataOption(value, 'allowDataUrl', false)
+  const allowedHostsValue = readOwnDataOption(value, 'allowedHosts', MISSING_OPTION)
+  const disallowedHostsValue = readOwnDataOption(value, 'disallowedHosts', MISSING_OPTION)
+
+  if (
+    !isPositiveInteger(maxLength) ||
+    typeof requireProtocol !== 'boolean' ||
+    typeof requireHost !== 'boolean' ||
+    typeof requireTld !== 'boolean' ||
+    typeof requirePort !== 'boolean' ||
+    typeof requireValidProtocol !== 'boolean' ||
+    typeof allowQueryComponents !== 'boolean' ||
+    typeof allowFragments !== 'boolean' ||
+    typeof allowDataUrl !== 'boolean'
+  ) {
+    return null
+  }
+
+  const protocols = copyOwnNormalizedSet(
+    protocolsValue,
+    normalizeProtocol,
+    DEFAULT_PROTOCOL_SET
+  )
+  const allowedHosts = copyOwnNormalizedSet(allowedHostsValue, normalizeHostname)
+  const disallowedHosts = copyOwnNormalizedSet(disallowedHostsValue, normalizeHostname)
+  if (!protocols || !allowedHosts || !disallowedHosts) return null
+
   return {
-    hasQueryComponent:
-      queryIndex !== -1 && (fragmentIndex === -1 || queryIndex < fragmentIndex),
-    hasFragmentComponent: fragmentIndex !== -1,
+    maxLength,
+    protocols,
+    requireProtocol,
+    requireHost,
+    requireTld,
+    requirePort,
+    requireValidProtocol,
+    allowQueryComponents,
+    allowFragments,
+    allowDataUrl,
+    allowedHosts,
+    disallowedHosts,
   }
 }
 
@@ -287,35 +283,15 @@ function findBase64Marker(value: string, commaIndex: number): boolean | null {
       const slashIndex = value.indexOf('/')
       if (slashIndex <= 0 || slashIndex >= partEnd - 1) return null
     }
-    if (isBase64Marker(value, partStart, partEnd)) {
+    if (
+      partEnd - partStart === 6 &&
+      value.slice(partStart, partEnd).toLowerCase() === 'base64'
+    ) {
       return partEnd === commaIndex ? true : null
     }
     partStart = partEnd + 1
   }
   return false
-}
-
-function isBase64Marker(value: string, start: number, end: number): boolean {
-  return (
-    end - start === 6 &&
-    (value.charCodeAt(start) | 32) === 98 &&
-    (value.charCodeAt(start + 1) | 32) === 97 &&
-    (value.charCodeAt(start + 2) | 32) === 115 &&
-    (value.charCodeAt(start + 3) | 32) === 101 &&
-    value.charCodeAt(start + 4) === 54 &&
-    value.charCodeAt(start + 5) === 52
-  )
-}
-
-function normalizeHostList(values: string[]): ReadonlySet<string> | null {
-  const normalized = new Set<string>()
-  for (const value of values) {
-    const hostname = normalizeHostname(value)
-    if (!hostname) return null
-    normalized.add(hostname)
-  }
-
-  return normalized
 }
 
 function normalizeHostname(value: unknown): string | null {
@@ -342,14 +318,7 @@ function normalizeHostname(value: unknown): string | null {
     return null
   }
 
-  let hostname = parsed.hostname.toLowerCase()
-  if (hostname.startsWith('[') && hostname.endsWith(']')) {
-    hostname = hostname.slice(1, -1)
-  } else if (hostname.endsWith('.')) {
-    hostname = hostname.slice(0, -1)
-  }
-
-  return hostname || null
+  return normalizeParsedHostname(parsed.hostname)
 }
 
 function normalizeParsedHostname(value: string): string | null {
@@ -361,10 +330,6 @@ function normalizeParsedHostname(value: string): string | null {
   }
 
   return hostname || null
-}
-
-function isPositiveInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }
 
 function hasExplicitPort(value: string): boolean {
@@ -379,40 +344,4 @@ function hasExplicitPort(value: string): boolean {
   }
 
   return HOST_WITH_PORT_PATTERN.test(host)
-}
-
-function isIpHostname(hostname: string): boolean {
-  const unwrapped =
-    hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname
-  if (unwrapped.includes(':')) return true
-
-  const parts = unwrapped.split('.')
-  return (
-    parts.length === 4 &&
-    parts.every(
-      (part) => IPV4_PART_PATTERN.test(part) && Number(part) >= 0 && Number(part) <= 255
-    )
-  )
-}
-
-function isValidDnsHostname(hostname: string, requireTld: boolean): boolean {
-  const normalized = hostname.endsWith('.') ? hostname.slice(0, -1) : hostname
-  if (!normalized || normalized.length > 253) return false
-
-  const labels = normalized.split('.')
-  if (requireTld && labels.length < 2) return false
-  if (
-    labels.some(
-      (label) =>
-        label.length === 0 ||
-        label.length > 63 ||
-        !DNS_LABEL_PATTERN.test(label)
-    )
-  ) {
-    return false
-  }
-
-  if (!requireTld) return true
-  const tld = labels.at(-1) ?? ''
-  return DNS_TLD_PATTERN.test(tld)
 }

@@ -1,60 +1,63 @@
 import type { LengthOptions } from '../types.js'
-import { INVALID_OPTION, readOwnDataOption } from '../options.js'
+import { getLruEntry, readOwnDataOption, setLruEntry } from '../options.js'
 
 const ASCII_ALPHA_PATTERN = /^[A-Za-z]+$/
 const ASCII_ALPHANUMERIC_PATTERN = /^[A-Za-z0-9]+$/
 const ASCII_PATTERN = /^[\x00-\x7F]*$/
+const LATIN_SCRIPT = ['Latin'] as const
+const CYRILLIC_SCRIPT = ['Cyrillic'] as const
+const ARABIC_SCRIPT = ['Arabic'] as const
 const LANGUAGE_SCRIPTS: Readonly<Record<string, readonly string[]>> = {
-  ar: ['Arabic'],
-  az: ['Latin'],
-  bg: ['Cyrillic'],
+  ar: ARABIC_SCRIPT,
+  az: LATIN_SCRIPT,
+  bg: CYRILLIC_SCRIPT,
   bn: ['Bengali'],
-  cs: ['Latin'],
-  da: ['Latin'],
-  de: ['Latin'],
+  cs: LATIN_SCRIPT,
+  da: LATIN_SCRIPT,
+  de: LATIN_SCRIPT,
   el: ['Greek'],
-  en: ['Latin'],
-  eo: ['Latin'],
-  es: ['Latin'],
-  fa: ['Arabic'],
-  fi: ['Latin'],
-  fr: ['Latin'],
+  en: LATIN_SCRIPT,
+  eo: LATIN_SCRIPT,
+  es: LATIN_SCRIPT,
+  fa: ARABIC_SCRIPT,
+  fi: LATIN_SCRIPT,
+  fr: LATIN_SCRIPT,
   gu: ['Gujarati'],
   he: ['Hebrew'],
   hi: ['Devanagari'],
-  hu: ['Latin'],
-  it: ['Latin'],
+  hu: LATIN_SCRIPT,
+  it: LATIN_SCRIPT,
   ja: ['Han', 'Hiragana', 'Katakana'],
-  kk: ['Cyrillic'],
+  kk: CYRILLIC_SCRIPT,
   kn: ['Kannada'],
   ko: ['Hangul'],
-  ku: ['Arabic'],
+  ku: ARABIC_SCRIPT,
   ml: ['Malayalam'],
-  nb: ['Latin'],
-  nl: ['Latin'],
-  nn: ['Latin'],
+  nb: LATIN_SCRIPT,
+  nl: LATIN_SCRIPT,
+  nn: LATIN_SCRIPT,
   or: ['Oriya'],
   pa: ['Gurmukhi'],
-  pl: ['Latin'],
-  pt: ['Latin'],
-  ru: ['Cyrillic'],
+  pl: LATIN_SCRIPT,
+  pt: LATIN_SCRIPT,
+  ru: CYRILLIC_SCRIPT,
   si: ['Sinhala'],
-  sk: ['Latin'],
-  sl: ['Latin'],
-  sr: ['Cyrillic'],
-  sv: ['Latin'],
+  sk: LATIN_SCRIPT,
+  sl: LATIN_SCRIPT,
+  sr: CYRILLIC_SCRIPT,
+  sv: LATIN_SCRIPT,
   ta: ['Tamil'],
   te: ['Telugu'],
   th: ['Thai'],
-  tr: ['Latin'],
-  uk: ['Cyrillic'],
-  vi: ['Latin'],
+  tr: LATIN_SCRIPT,
+  uk: CYRILLIC_SCRIPT,
+  vi: LATIN_SCRIPT,
   zh: ['Han', 'Bopomofo'],
 }
 const MAX_LOCALE_LENGTH = 128
 const MAX_LOCALE_CACHE_ENTRIES = 64
-const localePatternCache = new Map<string, RegExp | null>()
-const resolvedLocalePatternCache = new Map<string, RegExp | null>()
+const localePatternCache = /* @__PURE__ */ new Map<string, RegExp | null>()
+const resolvedLocalePatternCache = /* @__PURE__ */ new Map<string, RegExp | null>()
 
 /**
  * Check if string contains only letters (a-z, A-Z)
@@ -122,21 +125,51 @@ export function isAlphanumeric(str: string, locale: string = 'en-US'): boolean {
  * isLength('hello', { max: 3 }) // false
  * ```
  */
-export function isLength(str: string, options: LengthOptions = {}): boolean {
+export function isLength(
+  str: string,
+  options: LengthOptions = undefined as unknown as LengthOptions
+): boolean {
   if (typeof str !== 'string') {
     return false
   }
 
-  const resolvedOptions = resolveLengthOptions(options)
-  if (!resolvedOptions) return false
+  if (options === undefined) return true
 
-  const { min, max } = resolvedOptions
+  const rawMin = readOwnDataOption(options, 'min', undefined)
+  const rawMax = readOwnDataOption(options, 'max', undefined)
+  if (
+    rawMin !== undefined &&
+    (typeof rawMin !== 'number' || !Number.isSafeInteger(rawMin) || rawMin < 0)
+  ) {
+    return false
+  }
+  if (
+    rawMax !== undefined &&
+    (typeof rawMax !== 'number' || !Number.isSafeInteger(rawMax) || rawMax < 0)
+  ) {
+    return false
+  }
+  const min = rawMin ?? 0
+  const max = rawMax ?? Infinity
+  if (min > max) return false
+
   if (min === 0 && max === Infinity) return true
-  if (str.length < min) return false
-  if (min === 0 && str.length <= max) return true
+  const utf16Len = str.length
+  if (utf16Len < min) return false
+  if (min === 0 && utf16Len <= max) return true
 
   let length = 0
-  for (const _character of str) {
+  for (let i = 0; i < utf16Len; i++) {
+    const code = str.charCodeAt(i)
+    if (
+      code >= 0xd800 &&
+      code <= 0xdbff &&
+      i + 1 < utf16Len &&
+      str.charCodeAt(i + 1) >= 0xdc00 &&
+      str.charCodeAt(i + 1) <= 0xdfff
+    ) {
+      i += 1
+    }
     length += 1
     if (length > max) return false
     if (max === Infinity && length >= min) return true
@@ -152,12 +185,8 @@ function getLocalePattern(locale: string, alphanumeric: boolean): RegExp | null 
   }
 
   const resolvedCacheKey = `${alphanumeric ? 'alphanumeric' : 'alpha'}:${locale}`
-  if (resolvedLocalePatternCache.has(resolvedCacheKey)) {
-    const cached = resolvedLocalePatternCache.get(resolvedCacheKey) ?? null
-    resolvedLocalePatternCache.delete(resolvedCacheKey)
-    resolvedLocalePatternCache.set(resolvedCacheKey, cached)
-    return cached
-  }
+  const resolvedCached = getLruEntry(resolvedLocalePatternCache, resolvedCacheKey)
+  if (resolvedCached !== undefined) return resolvedCached
 
   const latinOverride = locale.toLowerCase().endsWith('@latin')
   const localeName = latinOverride ? locale.slice(0, -6) : locale
@@ -165,13 +194,15 @@ function getLocalePattern(locale: string, alphanumeric: boolean): RegExp | null 
   try {
     parsedLocale = new Intl.Locale(localeName)
   } catch {
-    cacheResolvedLocale(resolvedCacheKey, null)
+    setLruEntry(resolvedLocalePatternCache, resolvedCacheKey, null, MAX_LOCALE_CACHE_ENTRIES)
     return null
   }
 
-  const defaultScripts = LANGUAGE_SCRIPTS[parsedLocale.language]
+  const defaultScripts = Object.hasOwn(LANGUAGE_SCRIPTS, parsedLocale.language)
+    ? LANGUAGE_SCRIPTS[parsedLocale.language]
+    : undefined
   if (!defaultScripts) {
-    cacheResolvedLocale(resolvedCacheKey, null)
+    setLruEntry(resolvedLocalePatternCache, resolvedCacheKey, null, MAX_LOCALE_CACHE_ENTRIES)
     return null
   }
 
@@ -186,17 +217,15 @@ function getLocalePattern(locale: string, alphanumeric: boolean): RegExp | null 
     (scripts[0] === 'Latin' || scripts[0] === 'Latn')
   ) {
     const pattern = alphanumeric ? ASCII_ALPHANUMERIC_PATTERN : ASCII_ALPHA_PATTERN
-    cacheResolvedLocale(resolvedCacheKey, pattern)
+    setLruEntry(resolvedLocalePatternCache, resolvedCacheKey, pattern, MAX_LOCALE_CACHE_ENTRIES)
     return pattern
   }
 
   const cacheKey = `${alphanumeric ? 'alphanumeric' : 'alpha'}:${scripts.join(',')}`
-  if (localePatternCache.has(cacheKey)) {
-    const cached = localePatternCache.get(cacheKey) ?? null
-    localePatternCache.delete(cacheKey)
-    localePatternCache.set(cacheKey, cached)
-    cacheResolvedLocale(resolvedCacheKey, cached)
-    return cached
+  const patternCached = getLruEntry(localePatternCache, cacheKey)
+  if (patternCached !== undefined) {
+    setLruEntry(resolvedLocalePatternCache, resolvedCacheKey, patternCached, MAX_LOCALE_CACHE_ENTRIES)
+    return patternCached
   }
 
   const scriptParts = scripts.map((script) => `\\p{Script=${script}}`)
@@ -210,51 +239,13 @@ function getLocalePattern(locale: string, alphanumeric: boolean): RegExp | null 
       'u'
     )
   } catch {
-    cacheLocalePattern(cacheKey, null)
-    cacheResolvedLocale(resolvedCacheKey, null)
+    setLruEntry(localePatternCache, cacheKey, null, MAX_LOCALE_CACHE_ENTRIES)
+    setLruEntry(resolvedLocalePatternCache, resolvedCacheKey, null, MAX_LOCALE_CACHE_ENTRIES)
     return null
   }
-  cacheLocalePattern(cacheKey, pattern)
-  cacheResolvedLocale(resolvedCacheKey, pattern)
+  setLruEntry(localePatternCache, cacheKey, pattern, MAX_LOCALE_CACHE_ENTRIES)
+  setLruEntry(resolvedLocalePatternCache, resolvedCacheKey, pattern, MAX_LOCALE_CACHE_ENTRIES)
   return pattern
-}
-
-function cacheResolvedLocale(key: string, pattern: RegExp | null): void {
-  if (resolvedLocalePatternCache.has(key)) resolvedLocalePatternCache.delete(key)
-  if (resolvedLocalePatternCache.size >= MAX_LOCALE_CACHE_ENTRIES) {
-    const oldestKey = resolvedLocalePatternCache.keys().next().value
-    if (oldestKey !== undefined) resolvedLocalePatternCache.delete(oldestKey)
-  }
-  resolvedLocalePatternCache.set(key, pattern)
-}
-
-function cacheLocalePattern(key: string, pattern: RegExp | null): void {
-  if (localePatternCache.has(key)) localePatternCache.delete(key)
-  if (localePatternCache.size >= MAX_LOCALE_CACHE_ENTRIES) {
-    const oldestKey = localePatternCache.keys().next().value
-    if (oldestKey !== undefined) localePatternCache.delete(oldestKey)
-  }
-  localePatternCache.set(key, pattern)
-}
-
-function resolveLengthOptions(value: unknown): { min: number; max: number } | null {
-  const min = readOwnDataOption(value, 'min', undefined)
-  const max = readOwnDataOption(value, 'max', undefined)
-  if (min === INVALID_OPTION || max === INVALID_OPTION) return null
-  if (
-    min !== undefined &&
-    (typeof min !== 'number' || !Number.isSafeInteger(min) || min < 0)
-  ) {
-    return null
-  }
-  if (
-    max !== undefined &&
-    (typeof max !== 'number' || !Number.isSafeInteger(max) || max < 0)
-  ) {
-    return null
-  }
-  if (min !== undefined && max !== undefined && min > max) return null
-  return { min: min ?? 0, max: max ?? Infinity }
 }
 
 /**

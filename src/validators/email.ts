@@ -1,14 +1,41 @@
 import type { EmailOptions } from '../types.js'
 import { normalizeEmailDomain } from '../email-domain.js'
-import { copyOwnStringArray, INVALID_OPTION, readOwnDataOption } from '../options.js'
+import {
+  copyOwnNormalizedSet,
+  isPositiveInteger,
+  MISSING_OPTION,
+  readOwnDataOption,
+} from '../options.js'
 import { exceedsUtf8Length } from '../utf8.js'
 
 const DISPLAY_NAME_CONTROL_PATTERN = /[\x00-\x1F\x7F]/
 const INVALID_UNQUOTED_DISPLAY_NAME_PATTERN = /[.";<>]/
-const UTF8_LOCAL_PART_PATTERN = /^[\p{L}\p{N}\p{M}!#$%&'*+/=?^_`{|}~.-]+$/u
 const ASCII_LOCAL_PART_PATTERN = /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+$/
+const UTF8_LOCAL_PART_PATTERN = /^[\p{L}\p{N}\p{M}!#$%&'*+/=?^_`{|}~.-]+$/u
 const DEFAULT_MAX_EMAIL_LENGTH = 254
 const ALWAYS_INVALID_EMAIL = (_str: string): boolean => false
+
+export function isValidEmailLocalPart(
+  localPart: string,
+  allowUtf8: boolean
+): boolean {
+  const len = localPart.length
+  if (
+    len === 0 ||
+    len > 64 ||
+    localPart.charCodeAt(0) === 46 ||
+    localPart.charCodeAt(len - 1) === 46 ||
+    localPart.includes('..')
+  ) {
+    return false
+  }
+  if (ASCII_LOCAL_PART_PATTERN.test(localPart)) return true
+  return (
+    allowUtf8 &&
+    !exceedsUtf8Length(localPart, 64) &&
+    UTF8_LOCAL_PART_PATTERN.test(localPart)
+  )
+}
 
 /**
  * Validate the supported practical email-address subset
@@ -66,7 +93,9 @@ interface ResolvedEmailOptions {
   hostWhitelist: ReadonlySet<string>
 }
 
-const DEFAULT_RESOLVED_EMAIL_OPTIONS = Object.freeze(resolveEmailOptions({})!)
+const DEFAULT_RESOLVED_EMAIL_OPTIONS = /* @__PURE__ */ Object.freeze(
+  /* @__PURE__ */ resolveEmailOptions({})!
+)
 
 function validateEmail(str: string, options: ResolvedEmailOptions): boolean {
   if (typeof str !== 'string' || str.length === 0) return false
@@ -93,98 +122,72 @@ function validateEmail(str: string, options: ResolvedEmailOptions): boolean {
   }
 
   const address = parsedDisplay?.address ?? str
-  if (exceedsUtf8Length(address, 254)) return false
+  if (address.length > 254) return false
 
   const atIndex = address.indexOf('@')
   if (atIndex <= 0 || atIndex !== address.lastIndexOf('@')) return false
 
   const localPart = address.slice(0, atIndex)
   const rawDomain = address.slice(atIndex + 1)
-  if (
-    exceedsUtf8Length(localPart, 64) ||
-    exceedsUtf8Length(rawDomain, 254)
-  ) {
+
+  if (!isValidEmailLocalPart(localPart, allowUtf8LocalPart) || exceedsUtf8Length(address, 254)) {
     return false
   }
 
-  const localPartPattern = allowUtf8LocalPart
-    ? UTF8_LOCAL_PART_PATTERN
-    : ASCII_LOCAL_PART_PATTERN
-  if (
-    localPart.startsWith('.') ||
-    localPart.endsWith('.') ||
-    localPart.includes('..') ||
-    !localPartPattern.test(localPart)
-  ) {
-    return false
-  }
-
-  for (const character of blacklistedChars) {
-    if (localPart.includes(character)) return false
+  if (blacklistedChars.length > 0) {
+    for (const character of blacklistedChars) {
+      if (localPart.includes(character)) return false
+    }
   }
 
   const domain = normalizeEmailDomain(rawDomain, requireTld)
   if (!domain) return false
 
   if (hostWhitelist.size > 0 && !hostWhitelist.has(domain)) return false
-  if (hostBlacklist.has(domain)) return false
+  if (hostBlacklist.size > 0 && hostBlacklist.has(domain)) return false
 
   return true
 }
 
 function resolveEmailOptions(value: unknown): ResolvedEmailOptions | null {
-  if (!value || typeof value !== 'object') return null
+  const maxLength = readOwnDataOption(value, 'maxLength', DEFAULT_MAX_EMAIL_LENGTH)
+  const allowDisplayName = readOwnDataOption(value, 'allowDisplayName', false)
+  const requireDisplayName = readOwnDataOption(value, 'requireDisplayName', false)
+  const allowUtf8LocalPart = readOwnDataOption(value, 'allowUtf8LocalPart', true)
+  const requireTld = readOwnDataOption(value, 'requireTld', true)
+  const blacklistedChars = readOwnDataOption(value, 'blacklistedChars', '')
+  const hostBlacklistValue = readOwnDataOption(value, 'hostBlacklist', MISSING_OPTION)
+  const hostWhitelistValue = readOwnDataOption(value, 'hostWhitelist', MISSING_OPTION)
 
-  try {
-    const maxLength = readOwnDataOption(value, 'maxLength', DEFAULT_MAX_EMAIL_LENGTH)
-    const allowDisplayName = readOwnDataOption(value, 'allowDisplayName', false)
-    const requireDisplayName = readOwnDataOption(value, 'requireDisplayName', false)
-    const allowUtf8LocalPart = readOwnDataOption(value, 'allowUtf8LocalPart', true)
-    const requireTld = readOwnDataOption(value, 'requireTld', true)
-    const blacklistedChars = readOwnDataOption(value, 'blacklistedChars', '')
-    const hostBlacklistValue = readOwnDataOption(value, 'hostBlacklist', [])
-    const hostWhitelistValue = readOwnDataOption(value, 'hostWhitelist', [])
-    const hostBlacklistValues = copyOwnStringArray(hostBlacklistValue)
-    const hostWhitelistValues = copyOwnStringArray(hostWhitelistValue)
-
-    if (
-      maxLength === INVALID_OPTION ||
-      allowDisplayName === INVALID_OPTION ||
-      requireDisplayName === INVALID_OPTION ||
-      allowUtf8LocalPart === INVALID_OPTION ||
-      requireTld === INVALID_OPTION ||
-      blacklistedChars === INVALID_OPTION ||
-      hostBlacklistValue === INVALID_OPTION ||
-      hostWhitelistValue === INVALID_OPTION ||
-      !isPositiveInteger(maxLength) ||
-      typeof allowDisplayName !== 'boolean' ||
-      typeof requireDisplayName !== 'boolean' ||
-      typeof allowUtf8LocalPart !== 'boolean' ||
-      typeof requireTld !== 'boolean' ||
-      typeof blacklistedChars !== 'string' ||
-      !hostBlacklistValues ||
-      !hostWhitelistValues
-    ) {
-      return null
-    }
-
-    const hostBlacklist = normalizeDomains(hostBlacklistValues)
-    const hostWhitelist = normalizeDomains(hostWhitelistValues)
-    if (!hostBlacklist || !hostWhitelist) return null
-
-    return {
-      maxLength,
-      allowDisplayName,
-      requireDisplayName,
-      allowUtf8LocalPart,
-      requireTld,
-      blacklistedChars,
-      hostBlacklist,
-      hostWhitelist,
-    }
-  } catch {
+  if (
+    !isPositiveInteger(maxLength) ||
+    typeof allowDisplayName !== 'boolean' ||
+    typeof requireDisplayName !== 'boolean' ||
+    typeof allowUtf8LocalPart !== 'boolean' ||
+    typeof requireTld !== 'boolean' ||
+    typeof blacklistedChars !== 'string'
+  ) {
     return null
   }
+
+  const hostBlacklist = copyOwnNormalizedSet(hostBlacklistValue, normalizeHostDomain)
+  const hostWhitelist = copyOwnNormalizedSet(hostWhitelistValue, normalizeHostDomain)
+  if (!hostBlacklist || !hostWhitelist) return null
+
+  return {
+    maxLength,
+    allowDisplayName,
+    requireDisplayName,
+    allowUtf8LocalPart,
+    requireTld,
+    blacklistedChars,
+    hostBlacklist,
+    hostWhitelist,
+  }
+}
+
+function normalizeHostDomain(host: string): string | null {
+  return normalizeEmailDomain(host, false)
 }
 
 function parseDisplayAddress(value: string): { displayName: string; address: string } | null {
@@ -231,19 +234,4 @@ function isValidQuotedDisplayName(value: string): boolean {
   }
 
   return true
-}
-
-function normalizeDomains(hosts: string[]): ReadonlySet<string> | null {
-  const normalized = new Set<string>()
-  for (const host of hosts) {
-    const normalizedHost = normalizeEmailDomain(host, false)
-    if (!normalizedHost) return null
-    normalized.add(normalizedHost)
-  }
-
-  return normalized
-}
-
-function isPositiveInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }

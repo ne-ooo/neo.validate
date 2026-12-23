@@ -1,5 +1,5 @@
 import type { CreditCardOptions, CreditCardProvider } from '../types.js'
-import { INVALID_OPTION, readOwnDataOption } from '../options.js'
+import { readOwnDataOption } from '../options.js'
 
 const cardPatterns: Record<CreditCardProvider, RegExp> = {
   amex: /^3[47][0-9]{13}$/,
@@ -12,9 +12,14 @@ const cardPatterns: Record<CreditCardProvider, RegExp> = {
   visa: /^4[0-9]{12}(?:[0-9]{3,6})?$/,
 }
 
-const supportedCardPatterns = Object.values(cardPatterns)
-const CARD_SEPARATOR_PATTERN = /[- ]+/g
-const CARD_DIGITS_PATTERN = /^[0-9]{13,19}$/
+const otherCardPatterns = [
+  cardPatterns.amex,
+  cardPatterns.dinersclub,
+  cardPatterns.discover,
+  cardPatterns.jcb,
+  cardPatterns.mastercard,
+  cardPatterns.unionpay,
+]
 
 /**
  * Check if string is a valid credit card number (Luhn algorithm)
@@ -35,63 +40,79 @@ const CARD_DIGITS_PATTERN = /^[0-9]{13,19}$/
  * isCreditCard('invalid') // false
  * ```
  */
-export function isCreditCard(str: string, options: CreditCardOptions = {}): boolean {
+export function isCreditCard(
+  str: string,
+  options: CreditCardOptions = undefined as unknown as CreditCardOptions
+): boolean {
   if (typeof str !== 'string' || str.length === 0 || str.length > 64) {
     return false
   }
 
-  const provider = readOwnDataOption(options, 'provider', undefined)
-  if (
-    provider === INVALID_OPTION ||
-    (provider !== undefined &&
-      (typeof provider !== 'string' ||
-        !Object.prototype.hasOwnProperty.call(cardPatterns, provider)))
-  ) {
+  let provider: CreditCardProvider | undefined
+  if (options !== undefined) {
+    const rawProvider = readOwnDataOption(options, 'provider', undefined)
+    if (
+      rawProvider !== undefined &&
+      (typeof rawProvider !== 'string' || !Object.hasOwn(cardPatterns, rawProvider))
+    ) {
+      return false
+    }
+    provider = rawProvider as CreditCardProvider | undefined
+  }
+
+  // Strip conventional visual separators ('-' and ' ') and validate digits in one pass
+  let sanitized = str
+  let hasSeparator = false
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i)
+    if (code >= 48 && code <= 57) continue
+    if (code === 45 || code === 32) {
+      hasSeparator = true
+      continue
+    }
     return false
   }
 
-  // Remove conventional visual separators. Other whitespace is invalid.
-  const sanitized = str.replace(CARD_SEPARATOR_PATTERN, '')
-
-  // Credit cards are typically 13-19 digits
-  if (!CARD_DIGITS_PATTERN.test(sanitized)) {
-    return false
+  if (hasSeparator) {
+    sanitized = ''
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i)
+      if (code >= 48 && code <= 57) sanitized += str[i]
+    }
   }
 
-  const matchesProvider = provider !== undefined
-    ? cardPatterns[provider as CreditCardProvider].test(sanitized)
-    : supportedCardPatterns.some((pattern) => pattern.test(sanitized))
-  if (!matchesProvider) return false
+  const len = sanitized.length
+  if (len < 13 || len > 19) return false
 
-  // Validate using Luhn algorithm
+  if (provider !== undefined) {
+    if (!cardPatterns[provider].test(sanitized)) return false
+  } else {
+    const first = sanitized.charCodeAt(0)
+    const matched =
+      first === 52
+        ? cardPatterns.visa.test(sanitized)
+        : first === 53
+          ? cardPatterns.mastercard.test(sanitized)
+          : otherCardPatterns.some((pattern) => pattern.test(sanitized))
+    if (!matched) return false
+  }
+
   return luhnCheck(sanitized)
 }
 
 /**
  * Luhn algorithm (mod 10 checksum)
- *
- * The Luhn algorithm validates credit card numbers:
- * 1. Starting from the rightmost digit (check digit), double every second digit
- * 2. If doubling results in a two-digit number, add the digits together
- * 3. Sum all the digits
- * 4. If the total modulo 10 is 0, the number is valid
  */
 function luhnCheck(str: string): boolean {
   let sum = 0
   let isEven = false
 
-  // Traverse from right to left
   for (let i = str.length - 1; i >= 0; i--) {
-    let digit = parseInt(str[i]!, 10)
-
+    let digit = str.charCodeAt(i) - 48
     if (isEven) {
       digit *= 2
-      // If doubling results in two digits, add them together
-      if (digit > 9) {
-        digit -= 9
-      }
+      if (digit > 9) digit -= 9
     }
-
     sum += digit
     isEven = !isEven
   }

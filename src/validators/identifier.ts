@@ -1,6 +1,6 @@
 import type { JWTOptions, UUIDVersion } from '../types.js'
-import { INVALID_OPTION, readOwnDataOption } from '../options.js'
-import { isBase64 } from './format.js'
+import { isPositiveInteger, readOwnDataOption } from '../options.js'
+import { isValidBase64String } from './format.js'
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
@@ -10,9 +10,8 @@ const ISBN_SEPARATOR_PATTERN = /[\s-]/g
 const ISBN10_PATTERN = /^[0-9]{9}[0-9X]$/i
 const ISBN13_PATTERN = /^(?:978|979)[0-9]{10}$/
 const MONGO_ID_PATTERN = /^[0-9a-f]{24}$/i
-const BASE64_URL_PATTERN = /^[A-Za-z0-9_-]+$/
 const DEFAULT_MAX_JWT_LENGTH = 8192
-const utf8Decoder = new TextDecoder('utf-8', { fatal: true })
+const utf8Decoder = /* @__PURE__ */ new TextDecoder('utf-8', { fatal: true })
 
 /**
  * Check if string is a valid UUID
@@ -38,13 +37,14 @@ export function isUUID(str: string, version?: UUIDVersion): boolean {
       Number.isInteger(version) &&
       version >= 1 &&
       version <= 8 &&
-      str[14] === String(version) &&
+      str.charCodeAt(14) === 48 + version &&
       UUID_PATTERN.test(str)
     )
   }
 
-  const normalized = str.toLowerCase()
-  return UUID_PATTERN.test(str) || normalized === NIL_UUID || normalized === MAX_UUID
+  if (UUID_PATTERN.test(str)) return true
+  if (str === NIL_UUID || str === MAX_UUID) return true
+  return str.toLowerCase() === MAX_UUID
 }
 
 /**
@@ -93,11 +93,11 @@ function isISBN10(str: string): boolean {
 
   let sum = 0
   for (let i = 0; i < 9; i++) {
-    sum += parseInt(str[i]!, 10) * (10 - i)
+    sum += (str.charCodeAt(i) - 48) * (10 - i)
   }
 
-  const checksum = str[9]!.toUpperCase()
-  sum += checksum === 'X' ? 10 : parseInt(checksum, 10)
+  const lastCode = str.charCodeAt(9)
+  sum += (lastCode | 32) === 120 ? 10 : lastCode - 48
 
   return sum % 11 === 0
 }
@@ -112,10 +112,10 @@ function isISBN13(str: string): boolean {
 
   let sum = 0
   for (let i = 0; i < 12; i++) {
-    sum += parseInt(str[i]!, 10) * (i % 2 === 0 ? 1 : 3)
+    sum += (str.charCodeAt(i) - 48) * (i % 2 === 0 ? 1 : 3)
   }
 
-  const checksum = parseInt(str[12]!, 10)
+  const checksum = str.charCodeAt(12) - 48
   return (10 - (sum % 10)) % 10 === checksum
 }
 
@@ -153,18 +153,21 @@ export function isMongoId(str: string): boolean {
  * isJWT('invalid.token') // false
  * ```
  */
-export function isJWT(str: string, options: JWTOptions = {}): boolean {
+export function isJWT(
+  str: string,
+  options: JWTOptions = undefined as unknown as JWTOptions
+): boolean {
   if (typeof str !== 'string' || str.length === 0) {
     return false
   }
 
-  const maxLength = readOwnDataOption(options, 'maxLength', DEFAULT_MAX_JWT_LENGTH)
-  if (
-    maxLength === INVALID_OPTION ||
-    !isPositiveInteger(maxLength) ||
-    str.length > maxLength
-  ) {
-    return false
+  if (options === undefined) {
+    if (str.length > DEFAULT_MAX_JWT_LENGTH) return false
+  } else {
+    const maxLength = readOwnDataOption(options, 'maxLength', DEFAULT_MAX_JWT_LENGTH)
+    if (!isPositiveInteger(maxLength) || str.length > maxLength) {
+      return false
+    }
   }
 
   // JWT has 3 parts separated by dots
@@ -173,12 +176,11 @@ export function isJWT(str: string, options: JWTOptions = {}): boolean {
     return false
   }
 
-  if (
-    !parts.every(
-      (part) => BASE64_URL_PATTERN.test(part) && isBase64(part, { urlSafe: true })
-    )
-  ) {
-    return false
+  for (let i = 0; i < 3; i++) {
+    const part = parts[i]!
+    if (part.includes('=') || !isValidBase64String(part, true)) {
+      return false
+    }
   }
 
   const header = decodeJsonObject(parts[0]!)
@@ -200,8 +202,4 @@ function decodeJsonObject(segment: string): Record<string, unknown> | null {
   } catch {
     return null
   }
-}
-
-function isPositiveInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }

@@ -1,9 +1,8 @@
 import type { MACAddressOptions } from '../types.js'
-import { INVALID_OPTION, readOwnDataOption } from '../options.js'
+import { readOwnDataOption } from '../options.js'
 
 const IPV4_PATTERN =
-  /^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9])$/
-const IPV6_HEXTET_PATTERN = /^[0-9A-Fa-f]{1,4}$/
+  /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/
 const IPV6_ZONE_PATTERN = /^[0-9A-Za-z_.~-]+$/
 const MAX_IPV6_ADDRESS_LENGTH = 45
 const MAC_NO_SEPARATOR_PATTERN = /^[0-9A-Fa-f]{12}$/
@@ -33,27 +32,17 @@ export function isIP(str: string, version?: 4 | 6): boolean {
     return false
   }
 
-  if (version === 4) {
-    return isIPv4(str)
-  }
-
-  if (version === 6) {
-    return isIPv6(str)
-  }
-
+  if (version === 4) return isIPv4(str)
+  if (version === 6) return isIPv6(str)
   if (version !== undefined) return false
 
-  // Both versions allowed
   return isIPv4(str) || isIPv6(str)
 }
 
 /**
- * Check if string is a valid IPv4 address
+ * Check if string is a valid IPv4 address (no leading zeros)
  */
-function isIPv4(str: string): boolean {
-  // BUG-8c fix: tightened regex to reject leading zeros in octets.
-  // [01]?[0-9][0-9]? matched "001", "007", etc. because the optional [01]? combined with
-  // the required [0-9] allowed two leading zeros. Use explicit alternation without [01]? prefix.
+export function isIPv4(str: string): boolean {
   return IPV4_PATTERN.test(str)
 }
 
@@ -61,39 +50,72 @@ function isIPv4(str: string): boolean {
  * Check if string is a valid IPv6 address
  */
 function isIPv6(str: string): boolean {
-  const zoneSeparatorIndex = str.slice(0, MAX_IPV6_ADDRESS_LENGTH + 1).indexOf('%')
-  if (zoneSeparatorIndex === -1 && str.length > MAX_IPV6_ADDRESS_LENGTH) return false
-  let address = str
-  if (zoneSeparatorIndex !== -1) {
-    if (zoneSeparatorIndex !== str.lastIndexOf('%')) return false
-    const zone = str.slice(zoneSeparatorIndex + 1)
-    if (!IPV6_ZONE_PATTERN.test(zone)) return false
-    address = str.slice(0, zoneSeparatorIndex)
+  const len = str.length
+  const scanLimit = len < MAX_IPV6_ADDRESS_LENGTH + 1 ? len : MAX_IPV6_ADDRESS_LENGTH + 1
+  let addrEnd = len
+
+  for (let i = 0; i < scanLimit; i++) {
+    if (str.charCodeAt(i) === 37) {
+      addrEnd = i
+      break
+    }
   }
-  if (address.length > MAX_IPV6_ADDRESS_LENGTH) return false
 
-  const compressionIndex = address.indexOf('::')
-  const hasCompression = compressionIndex !== -1
-  if (hasCompression && compressionIndex !== address.lastIndexOf('::')) return false
+  if (addrEnd === len) {
+    if (len > MAX_IPV6_ADDRESS_LENGTH) return false
+  } else if (!IPV6_ZONE_PATTERN.test(str.slice(addrEnd + 1))) {
+    return false
+  }
 
-  const leftText = hasCompression ? address.slice(0, compressionIndex) : address
-  const rightText = hasCompression ? address.slice(compressionIndex + 2) : ''
-  const leftParts = leftText ? leftText.split(':') : []
-  const rightParts = rightText ? rightText.split(':') : []
-  const parts = [...leftParts, ...rightParts]
-  if (parts.some((part) => part.length === 0)) return false
+  if (addrEnd < 2) return false
 
+  let hasCompression = false
   let unitCount = 0
-  for (let index = 0; index < parts.length; index++) {
-    const part = parts[index]!
-    if (part.includes('.')) {
-      if (index !== parts.length - 1 || !address.endsWith(part) || !isIPv4(part)) return false
-      unitCount += 2
-      continue
+  let i = 0
+
+  if (str.charCodeAt(0) === 58) {
+    if (str.charCodeAt(1) !== 58) return false
+    hasCompression = true
+    i = 2
+    if (i === addrEnd) return true
+    if (str.charCodeAt(i) === 58) return false
+  }
+
+  while (i < addrEnd) {
+    const segStart = i
+    let hasDot = false
+    while (i < addrEnd) {
+      const c = str.charCodeAt(i)
+      if (c === 58) break
+      if (c === 46) hasDot = true
+      i += 1
     }
 
-    if (!IPV6_HEXTET_PATTERN.test(part)) return false
+    if (hasDot) {
+      if (i !== addrEnd || !isIPv4(str.slice(segStart, addrEnd))) return false
+      unitCount += 2
+      break
+    }
+
+    const segLen = i - segStart
+    if (segLen === 0 || segLen > 4) return false
+    for (let j = segStart; j < i; j++) {
+      const c = str.charCodeAt(j)
+      const l = c | 32
+      if (!((c >= 48 && c <= 57) || (l >= 97 && l <= 102))) return false
+    }
     unitCount += 1
+
+    if (i < addrEnd) {
+      i += 1
+      if (i === addrEnd) return false
+      if (str.charCodeAt(i) === 58) {
+        if (hasCompression) return false
+        hasCompression = true
+        i += 1
+        if (i < addrEnd && str.charCodeAt(i) === 58) return false
+      }
+    }
   }
 
   return hasCompression ? unitCount < 8 : unitCount === 8
@@ -114,9 +136,16 @@ function isIPv6(str: string): boolean {
  * isMACAddress('001B638445E6', { noSeparator: true }) // true
  * ```
  */
-export function isMACAddress(str: string, options: MACAddressOptions = {}): boolean {
+export function isMACAddress(
+  str: string,
+  options: MACAddressOptions = undefined as unknown as MACAddressOptions
+): boolean {
   if (typeof str !== 'string' || str.length === 0) {
     return false
+  }
+
+  if (options === undefined) {
+    return MAC_COLON_PATTERN.test(str) || MAC_HYPHEN_PATTERN.test(str)
   }
 
   const noSeparator = readOwnDataOption(options, 'noSeparator', false)
@@ -124,31 +153,18 @@ export function isMACAddress(str: string, options: MACAddressOptions = {}): bool
   const allowHyphen = readOwnDataOption(options, 'allowHyphen', true)
   const allowDot = readOwnDataOption(options, 'allowDot', false)
   if (
-    [noSeparator, allowColon, allowHyphen, allowDot].some(
-      (value) => value === INVALID_OPTION || typeof value !== 'boolean'
-    )
+    typeof noSeparator !== 'boolean' ||
+    typeof allowColon !== 'boolean' ||
+    typeof allowHyphen !== 'boolean' ||
+    typeof allowDot !== 'boolean'
   ) {
     return false
   }
 
-  // No separator (12 hex characters). This option adds a format; it does not
-  // disable the independently configured separated formats.
   if (noSeparator && MAC_NO_SEPARATOR_PATTERN.test(str)) return true
-
-  // Colon separator (00:1B:63:84:45:E6)
-  if (allowColon && MAC_COLON_PATTERN.test(str)) {
-    return true
-  }
-
-  // Hyphen separator (00-1B-63-84-45-E6)
-  if (allowHyphen && MAC_HYPHEN_PATTERN.test(str)) {
-    return true
-  }
-
-  // Dot separator - Cisco format (001B.6384.45E6)
-  if (allowDot && MAC_DOT_PATTERN.test(str)) {
-    return true
-  }
+  if (allowColon && MAC_COLON_PATTERN.test(str)) return true
+  if (allowHyphen && MAC_HYPHEN_PATTERN.test(str)) return true
+  if (allowDot && MAC_DOT_PATTERN.test(str)) return true
 
   return false
 }
@@ -173,13 +189,10 @@ export function isPort(str: string): boolean {
     return false
   }
 
-  // Check if numeric
   if (!PORT_PATTERN.test(str)) {
     return false
   }
 
   const port = Number(str)
-
-  // Valid port range: 1-65535
   return port >= 1 && port <= 65535
 }

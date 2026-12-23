@@ -31,6 +31,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- Eliminate default option object allocations and redundant option lookups across `isNumeric`, `isInt`, `isFloat`, `isDecimal`, `isLength`, `isMACAddress`, `isCreditCard`, `isJSON`, `isBase64`, `isJWT`, and `normalizeEmail` while preserving runtime function arity and accessor/proxy hardening
+- Add linear-time ASCII fast paths for email local-part and DNS domain validation, linear-time `charCodeAt` scanners for IPv6, credit cards, and surrogate-aware `isLength`, non-allocating regex + tail-bit checks for `isBase64`, regex-driven match jumping in `escape`, and deferred URL component checks so default `isURL` avoids `url.href` serialization
+- Deduplicate shared option/LRU/DNS helpers and reduce the gzipped ESM bundle (`node:zlib` `gzipSync` level 9) from 8,236 B to 8,182 B (back within the 8 KiB release budget) while shrinking single-function tree-shaken imports across 34 of 35 exports (33 of 35 gzip-9)
 - Add allocation-saving fast paths for unconstrained and one-sided `isLength` checks
 - Gate releases on low-severity advisories and a reviewed publish-file allowlist
 - Isolate build and test dependencies from the OIDC-enabled publish job

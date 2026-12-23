@@ -1,13 +1,14 @@
 import type { NumericOptions, IntOptions, FloatOptions } from '../types.js'
-import { INVALID_OPTION, readOwnDataOption } from '../options.js'
+import { getLruEntry, readOwnDataOption, setLruEntry } from '../options.js'
 
 const NUMERIC_PATTERN = /^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/
-const SIGNED_LEADING_ZERO_PATTERN = /^[+-]?0[0-9]/
+const STRICT_INT_PATTERN = /^[+-]?(?:0|[1-9][0-9]*)$/
 const INTEGER_PATTERN = /^[+-]?[0-9]+$/
 const DOT_FLOAT_PATTERN = /^[+-]?([0-9]*\.)?[0-9]+([eE][+-]?[0-9]+)?$/
 const MAX_LOCALE_LENGTH = 128
 const MAX_DECIMAL_SEPARATOR_CACHE_ENTRIES = 32
-const decimalSeparatorCache = new Map<string, string | null>()
+const decimalSeparatorCache = /* @__PURE__ */ new Map<string, string | null>()
+let defaultDecimalSeparator: string | null | undefined
 
 /**
  * Check if string is numeric
@@ -24,9 +25,16 @@ const decimalSeparatorCache = new Map<string, string | null>()
  * isNumeric('15', { min: 1, max: 10 }) // false
  * ```
  */
-export function isNumeric(str: string, options: NumericOptions = {}): boolean {
+export function isNumeric(
+  str: string,
+  options: NumericOptions = undefined as unknown as NumericOptions
+): boolean {
   if (typeof str !== 'string' || str.length === 0) {
     return false
+  }
+
+  if (options === undefined) {
+    return NUMERIC_PATTERN.test(str)
   }
 
   const resolvedOptions = resolveNumericOptions(options)
@@ -50,21 +58,25 @@ export function isNumeric(str: string, options: NumericOptions = {}): boolean {
  * isInt('0123', { allowLeadingZeroes: true }) // true
  * ```
  */
-export function isInt(str: string, options: IntOptions = {}): boolean {
+export function isInt(
+  str: string,
+  options: IntOptions = undefined as unknown as IntOptions
+): boolean {
   if (typeof str !== 'string' || str.length === 0) {
     return false
   }
 
-  const resolvedOptions = resolveIntOptions(options)
-  if (!resolvedOptions) return false
-  const { allowLeadingZeroes } = resolvedOptions
-
-  // Check for leading zeroes
-  if (!allowLeadingZeroes && SIGNED_LEADING_ZERO_PATTERN.test(str)) {
-    return false
+  if (options === undefined) {
+    return STRICT_INT_PATTERN.test(str)
   }
 
-  if (!INTEGER_PATTERN.test(str)) {
+  const resolvedOptions = resolveIntOptions(options)
+  if (!resolvedOptions) return false
+
+  const pattern = resolvedOptions.allowLeadingZeroes
+    ? INTEGER_PATTERN
+    : STRICT_INT_PATTERN
+  if (!pattern.test(str)) {
     return false
   }
 
@@ -86,9 +98,16 @@ export function isInt(str: string, options: IntOptions = {}): boolean {
  * isFloat('12,5', { locale: 'de-DE' }) // true
  * ```
  */
-export function isFloat(str: string, options: FloatOptions = {}): boolean {
+export function isFloat(
+  str: string,
+  options: FloatOptions = undefined as unknown as FloatOptions
+): boolean {
   if (typeof str !== 'string' || str.length === 0) {
     return false
+  }
+
+  if (options === undefined) {
+    return getDefaultDecimalSeparator() === '.' && DOT_FLOAT_PATTERN.test(str)
   }
 
   const resolvedOptions = resolveFloatOptions(options)
@@ -124,9 +143,20 @@ function validateFloat(str: string, options: ResolvedFloatOptions): boolean {
  * isDecimal('12,5', { locale: 'de-DE' }) // true
  * ```
  */
-export function isDecimal(str: string, options: FloatOptions = {}): boolean {
+export function isDecimal(
+  str: string,
+  options: FloatOptions = undefined as unknown as FloatOptions
+): boolean {
   if (typeof str !== 'string' || str.length === 0) {
     return false
+  }
+
+  if (options === undefined) {
+    return (
+      getDefaultDecimalSeparator() === '.' &&
+      str.includes('.') &&
+      DOT_FLOAT_PATTERN.test(str)
+    )
   }
 
   const resolvedOptions = resolveFloatOptions(options)
@@ -143,10 +173,10 @@ export function isDecimal(str: string, options: FloatOptions = {}): boolean {
 }
 
 interface ResolvedNumericOptions {
-  min?: number
-  max?: number
-  gt?: number
-  lt?: number
+  min: number | undefined
+  max: number | undefined
+  gt: number | undefined
+  lt: number | undefined
 }
 
 interface ResolvedIntOptions extends ResolvedNumericOptions {
@@ -158,10 +188,12 @@ interface ResolvedFloatOptions extends ResolvedNumericOptions {
 }
 
 function isDecimalInRange(value: string, options: ResolvedNumericOptions): boolean {
-  if (!hasRange(options)) return true
+  const { min, max, gt, lt } = options
+  if (min === undefined && max === undefined && gt === undefined && lt === undefined) {
+    return true
+  }
   const parsedValue = parseDecimal(value)
   if (!parsedValue) return false
-  const { min, max, gt, lt } = options
   if (min !== undefined && compareDecimals(parsedValue, parseFiniteNumber(min)) < 0) return false
   if (max !== undefined && compareDecimals(parsedValue, parseFiniteNumber(max)) > 0) return false
   if (gt !== undefined && compareDecimals(parsedValue, parseFiniteNumber(gt)) <= 0) return false
@@ -238,14 +270,19 @@ function compareMagnitudes(left: DecimalParts, right: DecimalParts): number {
   return 0
 }
 
+function getDefaultDecimalSeparator(): string | null {
+  if (defaultDecimalSeparator !== undefined && decimalSeparatorCache.size === 1) {
+    return defaultDecimalSeparator
+  }
+  const separator = getDecimalSeparator('en-US')
+  defaultDecimalSeparator = decimalSeparatorCache.size === 1 ? separator : undefined
+  return separator
+}
+
 function getDecimalSeparator(locale: string): string | null {
   if (locale.length > MAX_LOCALE_LENGTH) return null
-  if (decimalSeparatorCache.has(locale)) {
-    const cached = decimalSeparatorCache.get(locale) ?? null
-    decimalSeparatorCache.delete(locale)
-    decimalSeparatorCache.set(locale, cached)
-    return cached
-  }
+  const cached = getLruEntry(decimalSeparatorCache, locale)
+  if (cached !== undefined) return cached
 
   let separator: string | undefined
   try {
@@ -253,34 +290,20 @@ function getDecimalSeparator(locale: string): string | null {
       .formatToParts(1.1)
       .find((part) => part.type === 'decimal')?.value
   } catch {
-    cacheDecimalSeparator(locale, null)
+    setLruEntry(decimalSeparatorCache, locale, null, MAX_DECIMAL_SEPARATOR_CACHE_ENTRIES)
     return null
   }
 
   if (!separator) {
-    cacheDecimalSeparator(locale, null)
+    setLruEntry(decimalSeparatorCache, locale, null, MAX_DECIMAL_SEPARATOR_CACHE_ENTRIES)
     return null
   }
-  cacheDecimalSeparator(locale, separator)
+  setLruEntry(decimalSeparatorCache, locale, separator, MAX_DECIMAL_SEPARATOR_CACHE_ENTRIES)
   return separator
 }
 
-function cacheDecimalSeparator(locale: string, separator: string | null): void {
-  if (decimalSeparatorCache.has(locale)) decimalSeparatorCache.delete(locale)
-  if (decimalSeparatorCache.size >= MAX_DECIMAL_SEPARATOR_CACHE_ENTRIES) {
-    const oldestKey = decimalSeparatorCache.keys().next().value
-    if (oldestKey !== undefined) decimalSeparatorCache.delete(oldestKey)
-  }
-  decimalSeparatorCache.set(locale, separator)
-}
-
-function hasRange(options: ResolvedNumericOptions): boolean {
-  return (
-    options.min !== undefined ||
-    options.max !== undefined ||
-    options.gt !== undefined ||
-    options.lt !== undefined
-  )
+function isValidBound(bound: unknown): bound is number | undefined {
+  return bound === undefined || (typeof bound === 'number' && Number.isFinite(bound))
 }
 
 function resolveNumericOptions(value: unknown): ResolvedNumericOptions | null {
@@ -288,16 +311,10 @@ function resolveNumericOptions(value: unknown): ResolvedNumericOptions | null {
   const max = readOwnDataOption(value, 'max', undefined)
   const gt = readOwnDataOption(value, 'gt', undefined)
   const lt = readOwnDataOption(value, 'lt', undefined)
-  const bounds = [min, max, gt, lt]
-  if (
-    bounds.some((bound) => bound === INVALID_OPTION) ||
-    !bounds.every(
-    (bound) => bound === undefined || (typeof bound === 'number' && Number.isFinite(bound))
-    )
-  ) {
+  if (!isValidBound(min) || !isValidBound(max) || !isValidBound(gt) || !isValidBound(lt)) {
     return null
   }
-  return { min, max, gt, lt } as ResolvedNumericOptions
+  return { min, max, gt, lt }
 }
 
 function resolveIntOptions(value: unknown): ResolvedIntOptions | null {

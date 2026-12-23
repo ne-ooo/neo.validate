@@ -1,12 +1,12 @@
 import type { NormalizeEmailOptions } from '../types.js'
 import { normalizeEmailDomain } from '../email-domain.js'
-import { INVALID_OPTION, readOwnDataOption } from '../options.js'
+import { readOwnDataOption } from '../options.js'
 import { exceedsUtf8Length } from '../utf8.js'
+import { isValidEmailLocalPart } from '../validators/email.js'
 
 const DOT_PATTERN = /\./g
 const LOW_CONTROL_PATTERN = /[\x00-\x1F\x7F]/g
 const LOW_CONTROL_EXCEPT_NEWLINES_PATTERN = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g
-const NORMALIZABLE_LOCAL_PART_PATTERN = /^[\p{L}\p{N}\p{M}!#$%&'*+/=?^_`{|}~.-]+$/u
 
 /**
  * Trim whitespace from both ends of string
@@ -110,38 +110,56 @@ export function rtrim(str: string, chars?: string): string {
  * // 'user+tag@example.com'
  * ```
  */
-export function normalizeEmail(email: string, options: NormalizeEmailOptions = {}): string {
+export function normalizeEmail(
+  email: string,
+  options: NormalizeEmailOptions = undefined as unknown as NormalizeEmailOptions
+): string {
   if (typeof email !== 'string') return ''
-  if (email.length > 254 || !email.includes('@')) {
-    return email
-  }
-
-  const resolvedOptions = resolveNormalizeEmailOptions(options)
-  if (!resolvedOptions) return email
-  if (exceedsUtf8Length(email, 254)) return email
+  if (email.length > 254) return email
 
   const atIndex = email.indexOf('@')
-  if (atIndex <= 0 || atIndex !== email.lastIndexOf('@') || atIndex === email.length - 1) {
+  if (atIndex <= 0 || atIndex === email.length - 1 || email.indexOf('@', atIndex + 1) !== -1) {
     return email
   }
 
-  const {
-    allLowercase = true,
-    gmailRemoveDots = true,
-    gmailRemoveSubaddress = true,
-    outlookRemoveSubaddress = true,
-    yahooRemoveSubaddress = true,
-    gmailConvertGooglemail = true,
-  } = resolvedOptions
+  let allLowercase = true
+  let gmailRemoveDots = true
+  let gmailRemoveSubaddress = true
+  let outlookRemoveSubaddress = true
+  let yahooRemoveSubaddress = true
+  let gmailConvertGooglemail = true
+
+  if (options !== undefined) {
+    const vAllLowercase = readOwnDataOption(options, 'allLowercase', true)
+    const vGmailRemoveDots = readOwnDataOption(options, 'gmailRemoveDots', true)
+    const vGmailRemoveSubaddress = readOwnDataOption(options, 'gmailRemoveSubaddress', true)
+    const vOutlookRemoveSubaddress = readOwnDataOption(options, 'outlookRemoveSubaddress', true)
+    const vYahooRemoveSubaddress = readOwnDataOption(options, 'yahooRemoveSubaddress', true)
+    const vGmailConvertGooglemail = readOwnDataOption(options, 'gmailConvertGooglemail', true)
+    if (
+      typeof vAllLowercase !== 'boolean' ||
+      typeof vGmailRemoveDots !== 'boolean' ||
+      typeof vGmailRemoveSubaddress !== 'boolean' ||
+      typeof vOutlookRemoveSubaddress !== 'boolean' ||
+      typeof vYahooRemoveSubaddress !== 'boolean' ||
+      typeof vGmailConvertGooglemail !== 'boolean'
+    ) {
+      return email
+    }
+    allLowercase = vAllLowercase
+    gmailRemoveDots = vGmailRemoveDots
+    gmailRemoveSubaddress = vGmailRemoveSubaddress
+    outlookRemoveSubaddress = vOutlookRemoveSubaddress
+    yahooRemoveSubaddress = vYahooRemoveSubaddress
+    gmailConvertGooglemail = vGmailConvertGooglemail
+  }
 
   let local = email.slice(0, atIndex)
   let domain = email.slice(atIndex + 1)
-  if (
-    !isNormalizableLocalPart(local) ||
-    exceedsUtf8Length(domain, 254)
-  ) {
+  if (!isValidEmailLocalPart(local, true) || exceedsUtf8Length(email, 254)) {
     return email
   }
+
   const canonicalDomain = normalizeEmailDomain(domain, false)
   if (!canonicalDomain) return email
 
@@ -198,7 +216,7 @@ export function normalizeEmail(email: string, options: NormalizeEmailOptions = {
     }
   }
 
-  return isNormalizableLocalPart(local) ? `${local}@${domain}` : email
+  return isValidEmailLocalPart(local, true) ? `${local}@${domain}` : email
 }
 
 function findLeftTrimIndex(value: string, trimCharacters: ReadonlySet<string>): number {
@@ -234,17 +252,6 @@ function findRightTrimIndex(
   return index
 }
 
-function isNormalizableLocalPart(value: string): boolean {
-  return (
-    value.length > 0 &&
-    !exceedsUtf8Length(value, 64) &&
-    !value.startsWith('.') &&
-    !value.endsWith('.') &&
-    !value.includes('..') &&
-    NORMALIZABLE_LOCAL_PART_PATTERN.test(value)
-  )
-}
-
 /**
  * Remove control characters (ASCII 0-31 and 127)
  *
@@ -272,33 +279,4 @@ export function stripLow(str: string, keepNewLines: boolean = false): string {
 
   // Remove all control characters
   return str.replace(LOW_CONTROL_PATTERN, '')
-}
-
-function resolveNormalizeEmailOptions(value: unknown): Required<NormalizeEmailOptions> | null {
-  const allLowercase = readOwnDataOption(value, 'allLowercase', true)
-  const gmailRemoveDots = readOwnDataOption(value, 'gmailRemoveDots', true)
-  const gmailRemoveSubaddress = readOwnDataOption(value, 'gmailRemoveSubaddress', true)
-  const outlookRemoveSubaddress = readOwnDataOption(value, 'outlookRemoveSubaddress', true)
-  const yahooRemoveSubaddress = readOwnDataOption(value, 'yahooRemoveSubaddress', true)
-  const gmailConvertGooglemail = readOwnDataOption(
-    value,
-    'gmailConvertGooglemail',
-    true
-  )
-  const resolved = {
-    allLowercase,
-    gmailRemoveDots,
-    gmailRemoveSubaddress,
-    outlookRemoveSubaddress,
-    yahooRemoveSubaddress,
-    gmailConvertGooglemail,
-  }
-  if (
-    Object.values(resolved).some(
-      (option) => option === INVALID_OPTION || typeof option !== 'boolean'
-    )
-  ) {
-    return null
-  }
-  return resolved as Required<NormalizeEmailOptions>
 }
